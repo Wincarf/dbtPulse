@@ -1,0 +1,86 @@
+version: 2
+
+sources:
+  - name: fiction_retail
+    description: >
+      Fiction Retail e-commerce dataset ingested from SQLite
+      (platform instance: fiction-retail). Owned by commerce_team
+      for transactional order data.
+    database: main
+    schema: main
+    tags:
+      - financial
+      - transactional
+    tables:
+      - name: orders
+        description: >
+          Order header records with total value and shipping destination.
+          Upstream: customers, promotions. Downstream: order_items, shipments, returns.
+        identifier: orders
+        columns:
+          - name: order_id
+            description: Unique order identifier.
+            tests:
+              - not_null
+              - unique
+          - name: customer_id
+            description: Foreign key to customers.customer_id.
+          - name: order_date
+            description: Date the order was placed (ISO text format).
+            tests:
+              - not_null
+          - name: order_status
+            description: >
+              Lifecycle state of the order (e.g. Delivered, Cancelled, Returned).
+              Glossary term: order_status.
+          - name: total_amount
+            description: Total order value in USD.
+            tests:
+              - not_null
+          - name: payment_method
+            description: Payment method used at checkout.
+          - name: shipping_country
+            description: Destination country used as the shipping region dimension.
+            tests:
+              - not_null
+          - name: promo_id
+            description: Optional foreign key to promotions.promo_id.
+
+models:
+  - name: fct_orders_by_region_month
+    description: >
+      Monthly aggregation of order count and gross revenue by shipping region
+      (shipping_country). Built directly from the orders source table, which
+      DataHub tags as financial and transactional and assigns to commerce_team.
+    config:
+      tags:
+        - financial
+        - transactional
+        - commerce
+    columns:
+      - name: region_month_key
+        description: Surrogate key combining region and order_month (region-YYYY-MM).
+        tests:
+          - unique
+          - not_null
+      - name: region
+        description: >
+          Shipping destination country from orders.shipping_country.
+          Used as the regional breakdown for fulfillment geography.
+        tests:
+          - not_null
+      - name: order_month
+        description: >
+          Calendar month of the order (YYYY-MM), derived from orders.order_date.
+        tests:
+          - not_null
+      - name: total_orders
+        description: Count of distinct orders placed in the region and month.
+        tests:
+          - not_null
+      - name: total_revenue
+        description: >
+          Sum of orders.total_amount (USD) for the region and month.
+          Represents gross order revenue before returns or refunds.
+        tests:
+          - not_null

@@ -1,0 +1,38 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# IDEs
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# DataHub / local state
+.datahub/
+*.db
+
+# Cursor / Claude / agent caches
+.cursor/
+.claude/
+.agents/
+
+# Secrets — NEVER commit
+.env
+.env.local
+.env.*.local
+*.token
+*.key
+
+# Logs
+*.log

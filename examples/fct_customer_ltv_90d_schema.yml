@@ -1,0 +1,472 @@
+version: 2
+
+sources:
+  - name: fiction_retail
+    description: >
+      Fiction Retail e-commerce dataset ingested from SQLite
+      (platform instance: fiction-retail).  Covers 10 tables across
+      customers, orders, products, fulfilment, returns and promotions.
+    database: main
+    schema: main
+    tags:
+      - financial
+      - transactional
+    tables:
+      - name: customers
+        description: >
+          Customer master records — signup date, geography, segment label,
+          and PII contact details (name, email, phone). PII columns are
+          intentionally NOT propagated into derived fact tables. Consumers
+          that need PII must JOIN with this source through a governed
+          access policy (DataHub RBAC + pii tag enforcement).
+          Upstream: none (dimension). Downstream: orders, and every
+          customer-facing derived model including fct_customer_ltv_90d.
+          Owner: customer_team. Tag: pii. Glossary: customer_segment.
+        identifier: customers
+        columns:
+          - name: customer_id
+            description: >
+              Unique customer identifier (UUID text). Primary key of
+              customers.  Foreign key on orders.customer_id.
+            tests:
+              - not_null
+              - unique
+          - name: name
+            description: Customer full name (PII — access restricted to customer_team).
+            meta:
+              pii_category: name
+          - name: email
+            description: Customer email address (PII — access restricted to customer_team).
+            meta:
+              pii_category: email
+          - name: phone
+            description: Customer phone number (PII — access restricted to customer_team).
+            meta:
+              pii_category: phone
+          - name: signup_date
+            description: >
+              ISO date the customer registered their account.
+              Used for tenure calculations in LTV modelling.
+            tests:
+              - not_null
+          - name: country
+            description: Country of residence (ISO code or full name).
+          - name: state
+            description: State or province of residence.
+          - name: city
+            description: City of residence.
+          - name: customer_segment
+            description: >
+              Behavioural / account-type segmentation label.
+              Values observed: vip, active, new, dormant, churned.
+              Glossary term: customer_segment.
+            tests:
+              - accepted_values:
+                  values: ['vip', 'active', 'new', 'dormant', 'churned']
+
+      - name: orders
+        description: >
+          Order header records with total value, status, payment method,
+          shipping destination, and optional promotion link.
+          Upstream: customers (customer_id FK), promotions (promo_id FK).
+          Downstream: order_items, shipments, returns,
+          fct_orders_by_region_month, fct_customer_ltv_90d.
+          Owner: commerce_team. Tags: financial, transactional.
+          Glossary: order_status.
+        identifier: orders
+        columns:
+          - name: order_id
+            description: Unique order identifier (UUID text).
+            tests:
+              - not_null
+              - unique
+          - name: customer_id
+            description: Foreign key to customers.customer_id.
+            tests:
+              - not_null
+              - relationships:
+                  to: source('fiction_retail', 'customers')
+                  field: customer_id
+          - name: order_date
+            description: ISO date the order was placed by the customer.
+            tests:
+              - not_null
+          - name: order_status
+            description: >
+              Lifecycle state of the order.
+              Values: delivered, in_transit, fulfilling, confirmed,
+                      pending, backordered, disputed, canceled, returned.
+              Glossary term: order_status.  Only non-negative statuses
+              (delivered/in_transit/fulfilling/confirmed) contribute to
+              LTV gross revenue in fct_customer_ltv_90d.
+          - name: total_amount
+            description: >
+              Gross order total in USD (includes product, shipping, tax
+              per upstream semantics; discounts embedded in unit prices).
+            tests:
+              - not_null
+          - name: payment_method
+            description: Payment method used at checkout (card, wallet, …).
+          - name: shipping_country
+            description: Destination country for shipment.
+          - name: promo_id
+            description: Optional FK → promotions.promo_id (nullable).
+
+      - name: returns
+        description: >
+          Return records per (order, product). Each return has a refund
+          amount and a reason code.  Upstream: orders (order_id FK),
+          products (product_id FK).  Downstream: fct_customer_ltv_90d
+          (aggregated per order to reduce gross LTV to net LTV).
+          Owner: finance_team. Tags: financial, transactional.
+          Glossary: return_reason_code.
+        identifier: returns
+        columns:
+          - name: return_id
+            description: Unique return identifier (UUID text).
+            tests:
+              - not_null
+              - unique
+          - name: order_id
+            description: Foreign key → orders.order_id.
+            tests:
+              - not_null
+          - name: product_id
+            description: Foreign key → products.product_id.
+          - name: return_date
+            description: ISO date the return was initiated.
+            tests:
+              - not_null
+          - name: refund_amount
+            description: Refund value issued in USD (per return line).
+            tests:
+              - not_null
+          - name: return_reason_code
+            description: >
+              Standardised code for why the product was returned.
+              Glossary term: return_reason_code.
+          - name: processed_by
+            description: Agent or system identifier that closed the return.
+
+      - name: promotions
+        description: >
+          Promotion definitions: codes, discount percentages, validity
+          windows and usage caps.  Upstream: none.
+          Downstream: orders (via promo_id FK), LTV promo-usage flag.
+          Owner: marketing_team. Tag: reference_data.
+        identifier: promotions
+        columns:
+          - name: promo_id
+            description: Unique promotion identifier.
+            tests:
+              - not_null
+              - unique
+          - name: promo_code
+            description: Alphanumeric code customers enter at checkout.
+          - name: description
+            description: Human-readable promotion description.
+          - name: discount_pct
+            description: Percentage off (0.0 = no discount, 1.0 = 100% off).
+            Glossary term: discount_pct.
+          - name: valid_from
+            description: Promotion start date (inclusive).
+          - name: valid_until
+            description: Promotion end date (inclusive).
+          - name: applies_to_category
+            description: Optional product-category restriction (nullable).
+          - name: max_uses
+            description: Maximum redemptions allowed overall.
+          - name: status
+            description: Active / Expired lifecycle state.
+
+models:
+  - name: fct_customer_ltv_90d
+    description: >
+      **Rolling 90-day Customer Lifetime Value fact table for the
+      Growth team.**
+
+      Materialisation: **incremental**, unique_key =
+      `customer_ltv_id` (customer_id || '_' || ltv_window_end_date).
+      On each run the last ~100 days are rebuilt so late-arriving
+      returns and late status changes are re-stated correctly.
+
+      **PII handling:** Customer PII (name, email, phone) is intentionally
+      NOT projected into this fact table. Only non-PII attributes
+      (signup_date, geography, segment) are included. Downstream consumers
+      needing PII must JOIN back to the `customers` source through a
+      governed access policy enforced by DataHub RBAC and the `pii` tag.
+
+      **Business definition:**
+      Net LTV = sum(order.total_amount) for orders with status in
+      {delivered, in_transit, fulfilling, confirmed, shipped, processing}
+      in the 90 days ending on `ltv_window_end_date`,
+      MINUS sum(returns.refund_amount) for the same orders.
+
+      **Key metrics exposed:**
+      order_count, gross_ltv, total_refunds, **net_ltv**, avg_order_value,
+      promo_usage_rate, return_rate, recency (first/last order date),
+      purchase_span_days, weighted_projected_ltv_1y,
+      highly_engaged_flag, and quartile-based **ltv_tier**.
+
+      **Ownership:** growth_team (primary owner), with customer_team,
+      commerce_team, and finance_team as stakeholders / data providers.
+      **SLA:** materialised within 24h of the nightly orders ETL.
+    config:
+      tags:
+        - growth
+        - financial
+        - customer_metrics
+        - incremental
+    meta:
+      owner: growth_team
+      stakeholders:
+        - customer_team
+        - commerce_team
+        - finance_team
+      datahub:
+        domain: Growth
+        tier: Tier 2
+        sla: 24h
+    columns:
+      - name: customer_ltv_id
+        description: >
+          Surrogate composite primary key.
+          `customer_id || '_' || ltv_window_end_date`.  Ensures exactly
+          one LTV record per customer per window snapshot date.
+        tests:
+          - unique
+          - not_null
+
+      - name: customer_id
+        description: >
+          Foreign key → customers.customer_id.  Customer the LTV row
+          belongs to.  Use this column to join back to customers or
+          to any other customer-attribute model.
+        tests:
+          - not_null
+          - relationships:
+              to: source('fiction_retail', 'customers')
+              field: customer_id
+
+      - name: ltv_window_end_date
+        description: >
+          End date of the 90-day LTV window (inclusive).  The window
+          spans `[ltv_window_start_date, ltv_window_end_date]`.
+          This column is also the incremental partitioning column.
+        tests:
+          - not_null
+
+      - name: ltv_window_start_date
+        description: >
+          Start date of the 90-day LTV window (inclusive), i.e.
+          `ltv_window_end_date - 90 days`.
+        tests:
+          - not_null
+
+      - name: signup_date
+        description: Date the customer originally registered (non-PII).
+        tests:
+          - not_null
+
+      - name: country
+        description: Customer country of residence (customers.country).
+      - name: state
+        description: Customer state / province (customers.state).
+      - name: city
+        description: Customer city (customers.city).
+
+      - name: customer_segment
+        description: >
+          Customer's current segment label (from customers.customer_segment).
+          Values: vip, active, new, dormant, churned.
+          Used directly in the `weighted_projected_ltv_1y` multiplier.
+          Glossary term: customer_segment.
+        tests:
+          - accepted_values:
+              values: ['vip', 'active', 'new', 'dormant', 'churned']
+
+      # ── Core LTV metrics ────────────────────────────────────────
+      - name: order_count
+        description: >
+          Count of distinct orders placed by the customer inside the
+          90-day window.  Orders of *any* status are counted here so
+          the metric is order-volume based; gross_ltv / net_ltv apply
+          the status filter separately.
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      - name: gross_ltv
+        description: >
+          Sum of orders.total_amount across orders in the 90-day window
+          whose status is in
+          {delivered, in_transit, fulfilling, confirmed, shipped, processing}.
+          Cancelled, disputed, pending-initial, backordered and pure
+          returned orders are excluded at this stage.
+          Currency: USD, rounded to 2 decimals.
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      - name: total_refunds
+        description: >
+          Sum of returns.refund_amount aggregated per order and per
+          customer across the 90-day window.  Returns are joined on
+          order_id (returns has 1 row per returned product, so this
+          is summed per order first then per customer).
+          Currency: USD, rounded to 2 decimals.
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      - name: net_ltv
+        description: >
+          **Primary Growth-team KPI.** `gross_ltv - total_refunds`.
+          Net value the customer contributed in the trailing 90 days.
+          Currency: USD, rounded to 2 decimals.
+          Used directly to build the `ltv_tier` quartiles.
+        tests:
+          - not_null
+
+      - name: avg_order_value
+        description: >
+          `avg(net_amount)` per order for orders inside the LTV window.
+          USD, rounded to 2 decimals.  Zero when the customer had no
+          eligible orders in the window.
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      - name: largest_order_net
+        description: >
+          Maximum single-order net amount (after returns) for the
+          customer inside the window. USD.
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      - name: smallest_order_net
+        description: >
+          Minimum single-order net amount for the customer inside the
+          window. USD.
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      # ── Promo / returns behaviour ───────────────────────────────
+      - name: promo_orders_count
+        description: >
+          Number of orders in the window on which the customer used
+          a promo code (orders.promo_id IS NOT NULL).
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      - name: promo_usage_rate
+        description: >
+          `promo_orders_count / NULLIF(order_count, 0)`. Rounded to 4
+          decimal places so 0.2500 = 25%.  NULL-safe; 0 if no orders.
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: "between 0 and 1"
+
+      - name: returned_orders_count
+        description: >
+          Number of distinct orders in the window that had at least one
+          return line (returns.return_id > 0 for that order_id).
+          Used to compute return_rate.
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      - name: return_rate
+        description: >
+          `returned_orders_count / NULLIF(order_count, 0)`. Rounded to 4
+          decimals.  Indicates how often the customer returns orders.
+          High return_rate + high net_ltv may flag size/quality issues;
+          high return_rate + low net_ltv is a churn signal.
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: "between 0 and 1"
+
+      # ── Recency / frequency ─────────────────────────────────────
+      - name: first_order_in_window
+        description: >
+          Earliest order_date observed for the customer within the
+          90-day LTV window.  NULL when order_count = 0.
+
+      - name: last_order_in_window
+        description: >
+          Most recent order_date observed for the customer within the
+          90-day LTV window.  Used, together with ltv_window_end_date,
+          to derive recency in downstream segmentation models.
+          NULL when order_count = 0.
+
+      - name: purchase_span_days
+        description: >
+          `julianday(last_order_in_window) - julianday(first_order_in_window)`.
+          0 when the customer only has 1 order in the window.
+          Proxies purchase frequency: a large span with many orders
+          is a repeat-customer signal.
+        tests:
+          - not_null
+          - dbt_utils.expression_is_true:
+              expression: ">= 0"
+
+      # ── Growth-derived features ─────────────────────────────────
+      - name: weighted_projected_ltv_1y
+        description: >
+          Weighted 1-year LTV projection used for Growth targeting.
+          Multipliers are applied to net_ltv based on customer_segment:
+            vip      → × 1.15 (best retention, highest spend)
+            active   → × 1.00 (baseline)
+            new      → × 0.85 (new customers, still maturing)
+            dormant  → × 0.50 (low expected re-engagement)
+            churned  → × 0.10 (reactivation only)
+          Currency: USD, rounded to 2 decimals.  This is a heuristic,
+          not a financial-statement number — do not use for revenue
+          recognition.
+        tests:
+          - not_null
+
+      - name: highly_engaged_flag
+        description: >
+          1 when: order_count >= 2 AND last_order_in_window was within
+          the most recent 30 days of ltv_window_end_date.
+          0 otherwise.
+          Signals a repeat-purchasing, currently-active customer —
+          suitable for VIP nurture or high-CAC referral campaigns.
+        tests:
+          - not_null
+          - accepted_values:
+              values: [0, 1]
+
+      - name: ltv_tier
+        description: >
+          Quartile-based LTV tier assigned across all customers with
+          net_ltv > 0.  Customers with net_ltv <= 0 → 'Zero'.
+          Quartiles 4, 3, 2, 1 map to 'Tier A' (top 25%), 'Tier B',
+          'Tier C', 'Tier D' (bottom 25% of positive-LTV customers).
+          Used by Growth to bucket audiences: Tier A gets retention
+          offers, Tier B/C get upsell, Tier D get re-engagement.
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['Zero', 'Tier A', 'Tier B', 'Tier C', 'Tier D']
+
+      - name: dbt_loaded_at
+        description: >
+          Timestamp when dbt wrote this row (current_timestamp at
+          model-execution time).  Used to debug late/stale runs.
+        tests:
+          - not_null
